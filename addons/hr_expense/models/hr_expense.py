@@ -561,8 +561,12 @@ class HrExpense(models.Model):
     @api.depends('employee_id', 'employee_id.department_id')
     def _compute_from_employee_id(self):
         for expense in self:
-            expense.department_id = expense.employee_id.department_id
-            expense.manager_id = expense._get_default_responsible_for_approval()
+            if expense.state not in {'draft', 'submitted'}:
+                expense.department_id = expense.department_id
+                expense.manager_id = expense.manager_id
+            else:
+                expense.department_id = expense.employee_id.department_id
+                expense.manager_id = expense._get_default_responsible_for_approval()
 
     @api.depends('quantity', 'price_unit', 'tax_ids')
     def _compute_total_amount_currency(self):
@@ -581,7 +585,7 @@ class HrExpense(models.Model):
                     "Uh-oh! You can’t edit this expense.\n\n"
                     "Reach out to the administrators, flash your best smile, and see if they'll grant you the magical access you seek."
                 ))
-            expense.price_unit = (expense.total_amount / expense.quantity) if expense.quantity != 0 else 0.
+            expense.price_unit = expense.total_amount / (expense.quantity or 1)
 
     @api.depends(
         'date',
@@ -820,7 +824,7 @@ class HrExpense(models.Model):
                     company=expense.company_id,
                 )[product_id.id]
             else:
-                expense.price_unit = expense.company_currency_id.round(expense.total_amount / expense.quantity) if expense.quantity else 0.
+                expense.price_unit = expense.company_currency_id.round(expense.total_amount / (expense.quantity or 1))
 
     @api.depends('selectable_payment_method_line_ids')
     def _compute_payment_method_line_id(self):
@@ -1454,11 +1458,13 @@ class HrExpense(models.Model):
         moves_sudo = self.sudo().account_move_id
         draft_moves_sudo = moves_sudo.filtered(lambda m: m.state == 'draft')
         non_draft_moves_sudo = moves_sudo - draft_moves_sudo
+        debt_transfer_moves_sudo = self._get_debt_transfer_moves().sudo()
         non_draft_moves_sudo._reverse_moves(
             default_values_list=[{'invoice_date': fields.Date.context_today(move_sudo)} for move_sudo in non_draft_moves_sudo],
             cancel=True
         )
-        draft_moves_sudo.unlink()
+        draft_moves_sudo._unlink_or_reverse()
+        debt_transfer_moves_sudo._reverse_moves(cancel=True)
         self._do_reset_approval()
 
     def action_cap_reimbursement_to_policy(self):
@@ -1559,7 +1565,7 @@ class HrExpense(models.Model):
 
     @api.model
     def get_expense_dashboard(self, domain=None):
-        expense_state = {
+        expense_filters = {
             'draft': {
                 'description': _("To Submit"),
                 'amount': 0.0,
@@ -1570,18 +1576,18 @@ class HrExpense(models.Model):
                 'amount': 0.0,
                 'currency': self.env.company.currency_id.id,
             },
-            'approved': {
+            'to_pay': {
                 'description': _("Waiting Reimbursement"),
                 'amount': 0.0,
                 'currency': self.env.company.currency_id.id,
             }
         }
         if not self.env.user.employee_ids:
-            return expense_state
+            return expense_filters
         # Counting the expenses to display in the dashboard:
         # - To Submit: contains the expenses paid either by the employee or by the company, and that are draft or reported
         # - Waiting approval: contains expenses paid by the employee or paid by the company, and that have been submitted but still need to be approved/refused
-        # - To be reimbursed: contains ONLY expenses paid by the employee that are approved or posted, the payment has not yet been made
+        # - Waiting Reimbursement: contains ONLY expenses paid by the employee that are approved or posted, the payment has not yet been made
         base_domain = [
             ('employee_id', 'child_of', self.env.user.employee_ids.ids),
             '|', ('state', 'in', ('draft', 'submitted')),
@@ -1592,8 +1598,11 @@ class HrExpense(models.Model):
 
         fetched_expenses = self._read_group(base_domain, ['state'], ['total_amount:sum'])
         for state, total_amount_sum in fetched_expenses:
-            expense_state['approved' if state == 'posted' else state]['amount'] += total_amount_sum
-        return expense_state
+            if state in ('approved', 'posted'):
+                expense_filters['to_pay']['amount'] += total_amount_sum
+            else:
+                expense_filters[state]['amount'] += total_amount_sum
+        return expense_filters
 
     def action_approve_duplicates(self):
         root = self.env['ir.model.data']._xmlid_to_res_id("base.partner_root")
@@ -1826,7 +1835,9 @@ class HrExpense(models.Model):
             raise UserError(_("You cannot cancel an expense linked to a journal entry"))
 
         if draft_moves_sudo:
-            draft_moves_sudo.unlink()  # Else we have lingering moves
+            debt_transfer_moves_sudo = self._get_debt_transfer_moves().sudo()
+            draft_moves_sudo._unlink_or_reverse()  # Else we have lingering moves
+            debt_transfer_moves_sudo._reverse_moves(cancel=True)
 
         self.approval_state = 'refused'
         subtype_id = self.env['ir.model.data']._xmlid_to_res_id('mail.mt_comment')
@@ -1837,6 +1848,14 @@ class HrExpense(models.Model):
                 render_values={'reason': reason, 'name': expense.name},
             )
         self.update_activities_and_mails()
+
+    def _get_debt_transfer_moves(self):
+        """ Return the debt transfer entries of the expenses paid by the employee whose bill is sent separately.
+        They are posted when the expense is approved and only linked to its payment entry by their reconciliation.
+        """
+        return self.sudo().filtered(
+            lambda expense: expense.payment_mode == 'own_account' and expense.has_existing_bill,
+        ).account_move_id._get_reconciled_amls().move_id.with_env(self.env)
 
     def _get_split_values(self):
         self.ensure_one()
@@ -2180,8 +2199,7 @@ class HrExpense(models.Model):
             'ref': self.name,
             'move_type': 'entry',
             'partner_id': employee_partner.id,
-            'journal_id': self.env['account.journal'].search(
-                [('type', '=', 'bank'), ('company_id', '=', self.env.company.id)], limit=1).id,
+            'journal_id': self.payment_method_line_id.journal_id.id,
             'commercial_partner_id': employee_partner.id,
             'currency_id': self.currency_id.id,
             'company_id': self.company_id.id,

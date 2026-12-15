@@ -1706,7 +1706,7 @@ class PosOrder(models.Model):
 
         total_payments_by_session = {}
         for order in self - globally_invoiced:
-            payments = order._prepare_account_move_line_data_for_payments(
+            payments = order.with_company(order.company_id)._prepare_account_move_line_data_for_payments(
                 order.partner_id,
             )
 
@@ -1793,7 +1793,7 @@ class PosOrder(models.Model):
         else:
             order.defer_invoice_pdf = True
 
-        statement = self.session_id.bank_statement_id
+        statement = self.session_id.sudo().bank_statement_id
         if statement:
             statement._compute_balance_end_real()
 
